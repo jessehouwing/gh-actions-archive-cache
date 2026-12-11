@@ -24,6 +24,10 @@ func TestUpdateVariable(t *testing.T) {
 			t.Fatal("shell quotes not escaped")
 		}
 	}
+	updated := updateVariableNamed([]byte("OTHER=keep\n"), symlinkVariable, "true", true)
+	if !bytes.Contains(updated, []byte("export "+symlinkVariable+"='true'")) {
+		t.Fatalf("symlink variable not written: %q", updated)
+	}
 }
 
 func TestRunnerConfiguration(t *testing.T) {
@@ -36,26 +40,62 @@ func TestRunnerConfiguration(t *testing.T) {
 	writeTestFile(t, filepath.Join(runner, "bin", listener), nil)
 	p := filepath.Join(runner, ".env")
 	writeTestFile(t, p, []byte("OTHER=preserved\n"))
-	for _, dry := range []bool{true, false, false} {
-		if err := configureEnvironment("runner", runner, cache, dry, &bytes.Buffer{}); err != nil {
+	for _, test := range []struct {
+		dry         bool
+		useSymlinks bool
+	}{{true, true}, {false, true}, {false, false}} {
+		if err := configureEnvironment("runner", runner, cache, test.dry, test.useSymlinks, &bytes.Buffer{}); err != nil {
 			t.Fatal(err)
 		}
 		b, err := os.ReadFile(p)
 		if err != nil || !strings.Contains(string(b), "OTHER=preserved\n") {
 			t.Fatal("unrelated environment lost")
 		}
-		if dry && bytes.Contains(b, []byte(cacheVariable)) {
+		if test.dry && bytes.Contains(b, []byte(cacheVariable)) {
 			t.Fatal("dry run changed runner")
 		}
-		if !dry && bytes.Count(b, []byte(cacheVariable+"=")) != 1 {
+		if !test.dry && bytes.Count(b, []byte(cacheVariable+"=")) != 1 {
 			t.Fatal("configuration not idempotent")
+		}
+		want := "false"
+		if test.useSymlinks {
+			want = "true"
+		}
+		if !test.dry && !bytes.Contains(b, []byte(symlinkVariable+"="+want)) {
+			t.Fatalf("symlink setting not persisted: %s", b)
+		}
+	}
+}
+
+func TestRegistryConfigurationIncludesSymlinkSetting(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("registry persistence is Windows-only")
+	}
+	original := persistRegistry
+	defer func() { persistRegistry = original }()
+	for _, useSymlinks := range []bool{true, false} {
+		var got map[string]string
+		persistRegistry = func(scope string, values map[string]string, dry bool) error {
+			got = values
+			return nil
+		}
+		cache := filepath.Join(t.TempDir(), "cache")
+		if err := configureEnvironment("user", "", cache, true, useSymlinks, &bytes.Buffer{}); err != nil {
+			t.Fatal(err)
+		}
+		want := "false"
+		if useSymlinks {
+			want = "true"
+		}
+		if len(got) != 2 || got[symlinkVariable] != want || got[cacheVariable] == "" {
+			t.Fatalf("registry values for useSymlinks=%t: %v", useSymlinks, got)
 		}
 	}
 }
 
 func TestConfigurationScopeAndPlatformFiles(t *testing.T) {
 	for _, tt := range []struct{ scope, runner string }{{"", ""}, {"bad", ""}, {"runner", ""}, {"user", "runner"}} {
-		if err := configureEnvironment(tt.scope, tt.runner, "", true, &bytes.Buffer{}); err == nil {
+		if err := configureEnvironment(tt.scope, tt.runner, "", true, false, &bytes.Buffer{}); err == nil {
 			t.Errorf("accepted scope=%s runner=%s", tt.scope, tt.runner)
 		}
 	}
