@@ -23,7 +23,7 @@ func NewCommand(out, stderr io.Writer) *cobra.Command {
 	root.SetOut(out)
 	root.SetErr(stderr)
 	var cacheDir, format, host string
-	var dry bool
+	var dry, unpack bool
 	root.PersistentFlags().StringVar(&cacheDir, "cache-dir", "", "Cache directory (default: environment, then user cache)")
 	root.PersistentFlags().StringVar(&format, "format", "auto", "Archive format: auto, zip, tar.gz, both")
 	root.PersistentFlags().StringVar(&host, "hostname", "", "GitHub home host (github.com or tenant.ghe.com)")
@@ -54,6 +54,7 @@ func NewCommand(out, stderr io.Writer) *cobra.Command {
 		}
 		if name != "cleanup" {
 			cmd.Flags().BoolVar(&jsonOutput, "json", false, "Write a single JSON result document to stdout; suppress progress")
+			cmd.Flags().BoolVar(&unpack, "unpack", false, "Also unpack each archive into the runner's symlink-cache layout")
 		}
 		cmd.RunE = func(cmd *cobra.Command, args []string) (result error) {
 			if majors < 0 || perMajor < 0 {
@@ -128,20 +129,22 @@ func NewCommand(out, stderr io.Writer) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return c.download(cmd.Context(), g, entries, dry, out, stderr)
+			return c.download(cmd.Context(), g, entries, dry, unpack, out, stderr)
 		}
 		root.AddCommand(cmd)
 	}
 	var scope, runnerPath string
+	var useSymlinks bool
 	configure := &cobra.Command{
-		Use: "configure", Short: "Persist the cache environment variable for a runner, user, or system",
+		Use: "configure", Short: "Persist action cache and runner symlink settings",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return configureEnvironment(scope, runnerPath, cacheDir, dry, out)
+			return configureEnvironment(scope, runnerPath, cacheDir, dry, useSymlinks, out)
 		},
 	}
 	configure.Flags().StringVar(&scope, "scope", "", "Required: runner, user, or system")
 	configure.Flags().StringVar(&runnerPath, "runner-path", "", "Runner installation directory (runner scope only)")
+	configure.Flags().BoolVar(&useSymlinks, "use-symlinks", false, "Enable the runner's ACTIONS_RUNNER_SYMLINK_CACHED_ACTIONS feature")
 	root.AddCommand(configure)
 	return root
 }

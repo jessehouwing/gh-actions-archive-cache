@@ -14,17 +14,23 @@ import (
 )
 
 type entry struct {
-	Host   string `json:"host"`
-	Repo   string `json:"repo"`
-	Name   string `json:"name,omitempty"`
-	SHA    string `json:"sha"`
-	Ref    string `json:"ref"`
-	Format string `json:"format"`
-	Exact  bool   `json:"exact,omitempty"`
-	Pinned bool   `json:"pinned,omitempty"`
+	Host     string `json:"host"`
+	Repo     string `json:"repo"`
+	Name     string `json:"name,omitempty"`
+	SHA      string `json:"sha"`
+	Ref      string `json:"ref"`
+	Format   string `json:"format"`
+	Exact    bool   `json:"exact,omitempty"`
+	Pinned   bool   `json:"pinned,omitempty"`
+	Unpacked bool   `json:"unpacked,omitempty"`
 }
 
-func (e entry) key() string { return e.Repo + "/" + e.SHA + "." + e.Format }
+func (e entry) key() string {
+	if e.Unpacked {
+		return e.Repo + "/" + e.SHA + ".unpacked"
+	}
+	return e.Repo + "/" + e.SHA + "." + e.Format
+}
 
 type version struct {
 	tag                 string

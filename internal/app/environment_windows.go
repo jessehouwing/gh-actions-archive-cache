@@ -10,7 +10,7 @@ import (
 
 var persistRegistry = writeRegistry
 
-func writeRegistry(scope, value string, dry bool) error {
+func writeRegistry(scope string, values map[string]string, dry bool) error {
 	if dry {
 		return nil
 	}
@@ -23,8 +23,10 @@ func writeRegistry(scope, value string, dry bool) error {
 		return fmt.Errorf("open %s environment registry key (system scope requires elevation): %w", scope, err)
 	}
 	defer key.Close()
-	if err := key.SetStringValue(cacheVariable, value); err != nil {
-		return fmt.Errorf("set %s environment: %w", scope, err)
+	for name, value := range values {
+		if err := key.SetStringValue(name, value); err != nil {
+			return fmt.Errorf("set %s environment %s: %w", scope, name, err)
+		}
 	}
 	name, err := windows.UTF16PtrFromString("Environment")
 	if err != nil {

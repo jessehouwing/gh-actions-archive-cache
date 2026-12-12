@@ -35,11 +35,12 @@ func init() {
 	}
 	fixtureConfigRoot = os.Getenv("ARCHIVE_CACHE_TEST_CONFIG_ROOT")
 	if fixtureConfigRoot != "" {
-		persistRegistry = func(scope, value string, dry bool) error {
+		persistRegistry = func(scope string, values map[string]string, dry bool) error {
 			if dry {
 				return nil
 			}
-			return os.WriteFile(filepath.Join(fixtureConfigRoot, "registry-"+scope), []byte(fmt.Sprintf("%s=%s\n", cacheVariable, value)), 0o600)
+			return os.WriteFile(filepath.Join(fixtureConfigRoot, "registry-"+scope),
+				[]byte(fmt.Sprintf("%s=%s\n%s=%s\n", cacheVariable, values[cacheVariable], symlinkVariable, values[symlinkVariable])), 0o600)
 		}
 	}
 }

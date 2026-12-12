@@ -1,8 +1,9 @@
 # Prepopulate custom runner images
 
-Bake frequently used action archives into a VM or container image so each fresh
-self-hosted runner starts with them already available. This is especially useful
-for autoscaling/ephemeral runners behind a shared outbound gateway.
+Bake frequently used action archives, and optionally their unpacked action
+trees, into a VM or container image so each fresh self-hosted runner starts with
+them already available. This is especially useful for autoscaling/ephemeral
+runners behind a shared outbound gateway.
 
 The runner still resolves action references with GitHub at job startup. A cache
 hit avoids transferring and downloading the **repository archive**, not all
@@ -15,13 +16,14 @@ Image build
   install the runner and gh-actions-archive-cache
   download common action versions or lockfile dependencies
   set ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE for the runner
+  optionally set ACTIONS_RUNNER_SYMLINK_CACHED_ACTIONS=true
   remove build credentials and publish the image
 
 Runner startup
   register the runner using fresh runtime credentials
   start the runner with the baked-in cache setting
-  use cached archives when resolved SHAs match
-  download normally when a requested archive is missing
+  link cached unpacked trees when resolved SHAs match and symlinks are enabled
+  otherwise use cached archives or download normally when an archive is missing
 ```
 
 Archives are keyed by **commit SHA**, not a tag label. A moving tag such as `v4`
@@ -33,6 +35,47 @@ ZIP is used by Windows runners; tar.gz is used by Linux and macOS. Archive
 contents are architecture-independent, but the extension binary itself must
 match the image builder's OS/architecture. Use `--format both` only when
 preparing a cache to distribute to more than one operating system.
+
+Add `--unpack` to `download` or `from-lockfile` to materialize the runner's
+unpacked layout alongside the archives. The runner flag is a separate opt-in:
+pass `configure --use-symlinks` for the runner whose image includes those trees.
+This runner feature requires Actions Runner v2.332.0 or later. Without that
+flag, the CLI configures symlink use as disabled.
+
+The tree is stored as `CACHE/owner_repo/COMMIT_SHA/<archive-root>/...`, with a
+marker beside the archive-root directory. The archive-root wrapper is required:
+the runner expects exactly one child directory and links that directory into
+its job actions folder. On Unix the CLI normalizes extracted modes the way Git
+does: directories become 0755, and files become 0755 when the archive marks them
+executable and 0644 otherwise. Setuid, setgid, sticky, and archive-supplied
+owner or group/other write permissions are never applied. Windows has no POSIX
+execute permission bit. For safety, `--unpack` rejects symlinks, hard links,
+and other special archive entries, as well as path traversal and, on Windows,
+entry names that Windows would drop or alias (such as `nul` or names with a
+trailing dot or space). Use the archive-only cache for actions whose source
+archives contain those entries.
+
+Treat the unpacked tree as trusted runner input. Build it from trusted
+repositories, keep it owned by the image builder or Administrator, and grant
+the runner read/traverse access without write access to the files, tree, or
+parent directories. The CLI leaves the builder account as owner with write
+access, and the job account must not be that account: make the tree read-only
+for the runner user (for example root-owned with `chmod -R go-w`) as part of
+the image build. The CLI does not manage ownership or Windows ACLs, which are
+inherited from the parent directory. The marker records only the repository and
+commit SHA, and neither the CLI nor the runner verifies the tree's contents
+after unpacking or before linking.
+With symlinks enabled, actions execute directly from the shared tree; actions
+that try to modify their own files may fail. Missing trees or link-creation
+failures fall back to the archive path, but an action-load failure after a
+successful link does not. Do not enable this on a cache writable by jobs.
+On Windows, directory symlink creation may require Developer Mode or elevated
+privileges; verify it under the runner service account. If it cannot create
+the link, the runner falls back to the archive.
+
+`RUNNER_TOOL_CACHE` is separate from the action archive cache. This CLI does
+not populate toolcache entries, and a setup action that misses a pre-baked tool
+may need write access to install it.
 
 ## Prerequisites
 
@@ -120,18 +163,18 @@ RUNNER=/opt/actions-runner
 
 gh actions-archive-cache download actions/checkout \
   --latest-major-versions 2 --latest-versions-per-major 3 \
-  --cache-dir "$CACHE" --format tar.gz --hostname github.com
+  --cache-dir "$CACHE" --format tar.gz --unpack --hostname github.com
 
 gh actions-archive-cache download actions/setup-node \
   --latest-major-versions 2 --latest-versions-per-major 3 \
-  --cache-dir "$CACHE" --format tar.gz --hostname github.com
+  --cache-dir "$CACHE" --format tar.gz --unpack --hostname github.com
 
 gh actions-archive-cache download actions/cache \
   --latest-major-versions 1 --latest-versions-per-major 3 \
-  --cache-dir "$CACHE" --format tar.gz --hostname github.com
+  --cache-dir "$CACHE" --format tar.gz --unpack --hostname github.com
 
 gh actions-archive-cache configure --scope runner \
-  --runner-path "$RUNNER" --cache-dir "$CACHE"
+  --runner-path "$RUNNER" --cache-dir "$CACHE" --use-symlinks
 ```
 
 Runner scope writes the selected installation's `.env`, which `Runner.Listener`
@@ -139,14 +182,15 @@ loads when it starts, including as a service. This avoids relying on whether
 systemd inherited a shell profile or `/etc/environment`.
 
 If configuring a general-purpose image before installing the runner, use
-`configure --scope system --cache-dir /opt/actionarchivecache` to follow the
-runner-images `/etc/environment` model, then configure the eventual runner's
-`.env` once its binaries exist. Do not assume `/etc/environment` updates reach
-every service automatically.
+`configure --scope system --cache-dir /opt/actionarchivecache --use-symlinks`
+to follow the runner-images `/etc/environment` model, then configure the
+eventual runner's `.env` once its binaries exist. Do not assume `/etc/environment`
+updates reach every service automatically.
 
 Ensure the runtime account can traverse the cache directories and read the
-archives. Do not grant the job account cache-write access merely to get cache
-hits; the runner copies and extracts cached files into its job work area.
+archives and unpacked trees. Do not grant the job account cache-write access
+merely to get cache hits. With symlinks enabled, the runner executes from the
+pre-unpacked tree rather than making a per-job copy.
 
 ## Windows VM image example
 
@@ -160,19 +204,19 @@ $runner = 'C:\actions-runner'
 
 gh actions-archive-cache download actions/checkout `
     --latest-major-versions 2 --latest-versions-per-major 3 `
-    --cache-dir $cache --format zip --hostname github.com
+    --cache-dir $cache --format zip --unpack --hostname github.com
 if ($LASTEXITCODE -ne 0) { throw 'Preloading checkout failed' }
 
 gh actions-archive-cache download actions/setup-node `
     --latest-major-versions 2 --latest-versions-per-major 3 `
-    --cache-dir $cache --format zip --hostname github.com
+    --cache-dir $cache --format zip --unpack --hostname github.com
 if ($LASTEXITCODE -ne 0) { throw 'Preloading setup-node failed' }
 
 gh actions-archive-cache configure --scope system --cache-dir $cache
 if ($LASTEXITCODE -ne 0) { throw 'Configuring the machine environment failed' }
 
 gh actions-archive-cache configure --scope runner `
-    --runner-path $runner --cache-dir $cache
+    --runner-path $runner --cache-dir $cache --use-symlinks
 if ($LASTEXITCODE -ne 0) { throw 'Configuring the runner environment failed' }
 ```
 
@@ -195,10 +239,10 @@ RUNNER=/Users/runner/actions-runner
 
 gh actions-archive-cache download actions/checkout \
   --latest-major-versions 2 --latest-versions-per-major 3 \
-  --cache-dir "$CACHE" --format tar.gz --hostname github.com
+  --cache-dir "$CACHE" --format tar.gz --unpack --hostname github.com
 
 gh actions-archive-cache configure --scope runner \
-  --runner-path "$RUNNER" --cache-dir "$CACHE"
+  --runner-path "$RUNNER" --cache-dir "$CACHE" --use-symlinks
 ```
 
 `configure --scope user` uses shell exports, following runner-images' shell model.
@@ -212,7 +256,7 @@ from the workflows that will run on this image:
 
 ```bash
 gh actions-archive-cache from-lockfile /build-inputs/actions.lock \
-  --cache-dir /opt/actionarchivecache --format tar.gz \
+  --cache-dir /opt/actionarchivecache --format tar.gz --unpack \
   --hostname github.com
 ```
 
@@ -242,10 +286,10 @@ COPY actions.lock /build-inputs/actions.lock
 RUN --mount=type=secret,id=github_token \
     GH_TOKEN="$(cat /run/secrets/github_token)" \
     /usr/local/bin/gh-actions-archive-cache from-lockfile /build-inputs/actions.lock \
-      --hostname github.com --cache-dir /opt/actionarchivecache --format tar.gz
+      --hostname github.com --cache-dir /opt/actionarchivecache --format tar.gz --unpack
 
 RUN /usr/local/bin/gh-actions-archive-cache configure --scope runner \
-      --runner-path /opt/actions-runner --cache-dir /opt/actionarchivecache
+      --runner-path /opt/actions-runner --cache-dir /opt/actionarchivecache --use-symlinks
 ```
 
 Supply `github_token` using your build system's secret integration. Avoid shell
@@ -264,7 +308,7 @@ Select the tenant explicitly for its lockfiles and unlocked action discovery:
 
 ```bash
 gh actions-archive-cache from-lockfile /build-inputs/actions.lock \
-  --hostname TENANT.ghe.com --cache-dir /opt/actionarchivecache --format tar.gz
+  --hostname TENANT.ghe.com --cache-dir /opt/actionarchivecache --format tar.gz --unpack
 ```
 
 Have the build system inject both credentials when needed:
@@ -316,12 +360,12 @@ coordinate with an actively running Actions runner.
 1. Run the same import/download twice during the build. The second run should
    report cached entries and no archive downloads. A fully cached pinned
    lockfile import makes no network requests.
-2. Verify the final image retains the cache and the runner's `.env` setting,
-   with paths correct for the runtime account.
+2. Verify the final image retains the cache and the runner's `.env` settings,
+   including the symlink opt-in and paths correct for the runtime account.
 3. Start an unregistered copy of the image, register it using fresh runtime
    credentials, and execute a representative workflow against the exact
    preloaded commits.
-4. Inspect the runner's diagnostic logs for the existing archive lookup/copy
+4. Inspect the runner's diagnostic logs for the symlink or archive lookup/copy
    messages and compare outbound archive requests with an uncached image.
    Cache-file layout checks alone do not prove a real runner cache hit.
 5. Test a commit absent from the image to confirm ordinary download fallback

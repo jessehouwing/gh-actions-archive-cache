@@ -68,6 +68,15 @@ func fixtureArchive(t *testing.T, format string) []byte {
 		if _, err := io.WriteString(f, "name: integration\n"); err != nil {
 			t.Fatal(err)
 		}
+		executable := &zip.FileHeader{Name: "fixture/run.sh"}
+		executable.SetMode(0o755)
+		f, err = w.CreateHeader(executable)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(f, "#!/bin/sh\n"); err != nil {
+			t.Fatal(err)
+		}
 		if err := w.Close(); err != nil {
 			t.Fatal(err)
 		}
@@ -86,6 +95,13 @@ func fixtureArchive(t *testing.T, format string) []byte {
 			t.Fatal(err)
 		}
 		if _, err := io.WriteString(w, content); err != nil {
+			t.Fatal(err)
+		}
+		script := "#!/bin/sh\n"
+		if err := w.WriteHeader(&tar.Header{Name: "fixture/run.sh", Size: int64(len(script)), Mode: 0o755}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(w, script); err != nil {
 			t.Fatal(err)
 		}
 		if err := w.Close(); err != nil {
@@ -331,6 +347,81 @@ func TestDownloadJSONAndHumanProgress(t *testing.T) {
 	}
 }
 
+func TestUnpackedCacheDownloadAndLockfile(t *testing.T) {
+	root := t.TempDir()
+	cache := filepath.Join(root, "cache")
+	lock := filepath.Join(root, "actions.lock")
+	write(t, lock, lockData("github.com"))
+	f := &fixture{zip: fixtureArchive(t, "zip"), tar: fixtureArchive(t, "tar.gz")}
+	server := httptest.NewServer(http.HandlerFunc(f.serve))
+	defer server.Close()
+
+	out, stderr, err := run(t, root, server.URL, "download", "o/r@v2.1.1", "--hostname", "github.com",
+		"--cache-dir", cache, "--format", "both", "--unpack", "--json")
+	var report struct {
+		Results []struct {
+			Format       string `json:"format"`
+			Status       string `json:"status"`
+			UnpackStatus string `json:"unpack_status"`
+			UnpackPath   string `json:"unpack_path"`
+		} `json:"results"`
+		Unpacked        int `json:"unpacked"`
+		CachedUnpacked  int `json:"cached_unpacked"`
+		PlannedUnpacked int `json:"planned_unpacked"`
+		Failed          int `json:"failed"`
+	}
+	if err != nil || stderr != "" || json.Unmarshal([]byte(out), &report) != nil ||
+		report.Unpacked != 1 || report.Failed != 0 || len(report.Results) != 2 ||
+		report.Results[0].UnpackStatus != "unpacked" || report.Results[1].UnpackStatus != "reused" ||
+		report.Results[0].UnpackPath != report.Results[1].UnpackPath {
+		t.Fatalf("unpacked download: %v %s %s %+v", err, out, stderr, report)
+	}
+	unpacked := report.Results[0].UnpackPath
+	for _, path := range []string{
+		filepath.Join(unpacked, "fixture", "action.yml"),
+		filepath.Join(unpacked, "fixture", "run.sh"),
+		filepath.Join(unpacked, ".gh-actions-archive-cache-unpacked.json"),
+	} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("unpacked file missing %q: %v", path, err)
+		}
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(filepath.Join(unpacked, "fixture", "run.sh"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm()&0o111 == 0 {
+			t.Fatalf("ZIP executable bit not preserved: mode=%o", info.Mode().Perm())
+		}
+	}
+
+	out, stderr, err = run(t, root, server.URL, "from-lockfile", lock, "--hostname", "github.com",
+		"--cache-dir", cache, "--format", "tar.gz", "--unpack", "--json")
+	var lockReport struct {
+		Results []struct {
+			UnpackStatus string `json:"unpack_status"`
+			UnpackPath   string `json:"unpack_path"`
+		} `json:"results"`
+		Unpacked int `json:"unpacked"`
+		Failed   int `json:"failed"`
+	}
+	if err != nil || stderr != "" || json.Unmarshal([]byte(out), &lockReport) != nil ||
+		lockReport.Unpacked != 1 || lockReport.Failed != 0 || len(lockReport.Results) != 1 ||
+		lockReport.Results[0].UnpackStatus != "unpacked" {
+		t.Fatalf("unpacked lockfile import: %v %s %s %+v", err, out, stderr, lockReport)
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(filepath.Join(lockReport.Results[0].UnpackPath, "fixture", "run.sh"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm()&0o111 == 0 {
+			t.Fatalf("tar executable bit not preserved: mode=%o", info.Mode().Perm())
+		}
+	}
+}
+
 func lockData(host string) []byte {
 	return []byte(fmt.Sprintf("version: v0.0.3\nworkflows:\n  .github/workflows/ci.yml:\n    - o/r@v1\ndependencies:\n  o/r@v1:\n    hostname: %s\n    ref: v1\n    commit: sha1-%s\n    owner_id: 1\n    repo_id: 2\n", host, strings.Repeat("b", 40)))
 }
@@ -465,7 +556,7 @@ func TestCompiledConfigurationAndInvalidArguments(t *testing.T) {
 	}
 	write(t, filepath.Join(runner, "bin", listener), nil)
 	write(t, filepath.Join(runner, ".env"), []byte("OTHER=keep\r\n"))
-	args := []string{"configure", "--scope", "runner", "--runner-path", runner, "--cache-dir", cache}
+	args := []string{"configure", "--scope", "runner", "--runner-path", runner, "--cache-dir", cache, "--use-symlinks"}
 	before := snapshot(t, runner)
 	if out, stderr, err := run(t, root, "", append(args, "--dry-run")...); err != nil {
 		t.Fatalf("config preview: %v %s %s", err, out, stderr)
@@ -479,8 +570,16 @@ func TestCompiledConfigurationAndInvalidArguments(t *testing.T) {
 		}
 	}
 	b, err := os.ReadFile(filepath.Join(runner, ".env"))
-	if err != nil || bytes.Count(b, []byte("ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE=")) != 1 || !bytes.Contains(b, []byte("OTHER=keep\r\n")) {
+	if err != nil || bytes.Count(b, []byte("ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE=")) != 1 ||
+		bytes.Count(b, []byte("ACTIONS_RUNNER_SYMLINK_CACHED_ACTIONS=true")) != 1 || !bytes.Contains(b, []byte("OTHER=keep\r\n")) {
 		t.Fatalf("configuration preservation failed: %s %v", b, err)
+	}
+	if out, stderr, err := run(t, root, "", "configure", "--scope", "runner", "--runner-path", runner, "--cache-dir", cache); err != nil {
+		t.Fatalf("configure without symlinks: %v %s %s", err, out, stderr)
+	}
+	b, err = os.ReadFile(filepath.Join(runner, ".env"))
+	if err != nil || !bytes.Contains(b, []byte("ACTIONS_RUNNER_SYMLINK_CACHED_ACTIONS=false")) {
+		t.Fatalf("symlink opt-in not disabled by default: %s %v", b, err)
 	}
 	for _, scope := range []string{"user", "system"} {
 		if out, stderr, err := run(t, root, "", "configure", "--scope", scope, "--cache-dir", cache); err != nil {

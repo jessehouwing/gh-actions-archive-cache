@@ -32,25 +32,30 @@ type cache struct {
 }
 
 type downloadResult struct {
-	Host       string `json:"host"`
-	Repository string `json:"repository"`
-	Ref        string `json:"ref"`
-	SHA        string `json:"sha"`
-	Format     string `json:"format"`
-	Path       string `json:"path"`
-	Status     string `json:"status"`
-	Error      string `json:"error,omitempty"`
+	Host         string `json:"host"`
+	Repository   string `json:"repository"`
+	Ref          string `json:"ref"`
+	SHA          string `json:"sha"`
+	Format       string `json:"format"`
+	Path         string `json:"path"`
+	Status       string `json:"status"`
+	UnpackStatus string `json:"unpack_status,omitempty"`
+	UnpackPath   string `json:"unpack_path,omitempty"`
+	Error        string `json:"error,omitempty"`
 }
 
 type downloadReport struct {
-	CacheDirectory string           `json:"cache_directory"`
-	DryRun         bool             `json:"dry_run"`
-	Results        []downloadResult `json:"results"`
-	Downloaded     int              `json:"downloaded"`
-	Cached         int              `json:"cached"`
-	Planned        int              `json:"planned"`
-	Failed         int              `json:"failed"`
-	Errors         []string         `json:"errors"`
+	CacheDirectory  string           `json:"cache_directory"`
+	DryRun          bool             `json:"dry_run"`
+	Results         []downloadResult `json:"results"`
+	Downloaded      int              `json:"downloaded"`
+	Cached          int              `json:"cached"`
+	Planned         int              `json:"planned"`
+	Unpacked        int              `json:"unpacked,omitempty"`
+	CachedUnpacked  int              `json:"cached_unpacked,omitempty"`
+	PlannedUnpacked int              `json:"planned_unpacked,omitempty"`
+	Failed          int              `json:"failed"`
+	Errors          []string         `json:"errors"`
 }
 
 func safeDirectory(dir string, create bool) error {
@@ -121,6 +126,9 @@ func (c *cache) destination(e entry) (string, error) {
 	dir, err := c.repositoryDirectory(e.Repo, e.Name)
 	if err != nil {
 		return "", err
+	}
+	if e.Unpacked {
+		return filepath.Join(dir, e.SHA), nil
 	}
 	return filepath.Join(dir, e.SHA+"."+e.Format), nil
 }
@@ -351,6 +359,9 @@ func validateArchive(p, format string) error {
 }
 
 func (c *cache) present(e entry) (bool, error) {
+	if e.Unpacked {
+		return c.unpackedPresent(e)
+	}
 	p, err := c.destination(e)
 	if err != nil {
 		return false, err
@@ -434,14 +445,15 @@ func (c *cache) fetch(ctx context.Context, g *github, e entry) (err error) {
 	return os.Rename(temp, p)
 }
 
-func (c *cache) download(ctx context.Context, g *github, entries []entry, dry bool, out, stderr io.Writer) error {
+func (c *cache) download(ctx context.Context, g *github, entries []entry, dry, unpack bool, out, stderr io.Writer) error {
 	if err := c.checkHosts(entries); err != nil {
 		return err
 	}
 	seen := map[string]bool{}
 	success := map[string]entry{}
 	cached, downloaded, failed := 0, 0, 0
-	planned := 0
+	planned, unpackedCount, cachedUnpacked, plannedUnpacked := 0, 0, 0, 0
+	unpackedSeen := map[string]bool{}
 	unique := map[string]bool{}
 	for _, e := range entries {
 		unique[e.key()] = true
@@ -450,7 +462,11 @@ func (c *cache) download(ctx context.Context, g *github, entries []entry, dry bo
 	report := downloadReport{CacheDirectory: c.root, DryRun: dry, Results: []downloadResult{}, Errors: []string{}}
 	if !c.jsonOutput {
 		fmt.Fprintf(out, "Cache: %s\n", c.root)
-		fmt.Fprintf(stderr, "Processing %d archives sequentially (including local validation)...\n", total)
+		if unpack {
+			fmt.Fprintf(stderr, "Processing %d archives sequentially (including local validation and unpacking)...\n", total)
+		} else {
+			fmt.Fprintf(stderr, "Processing %d archives sequentially (including local validation)...\n", total)
+		}
 	}
 	var errs []error
 	for _, e := range entries {
@@ -503,14 +519,57 @@ func (c *cache) download(ctx context.Context, g *github, entries []entry, dry bo
 				}
 			}
 		}
+		var unpackStatus, unpackPath string
+		if err == nil && !dry {
+			c.record(e)
+		}
+		if err == nil && unpack {
+			unpacked := unpackedEntry(e)
+			unpackPath, err = c.destination(unpacked)
+			unpackKey := unpacked.key()
+			if err == nil {
+				if unpackedSeen[unpackKey] {
+					unpackStatus = "reused"
+				} else {
+					var unpackExists bool
+					unpackExists, err = c.present(unpacked)
+					switch {
+					case err != nil:
+					case unpackExists:
+						unpackStatus = "cached"
+						cachedUnpacked++
+					case dry:
+						unpackStatus = "planned"
+						plannedUnpacked++
+					default:
+						err = c.unpackArchive(ctx, e, p)
+						if err == nil {
+							unpackStatus = "unpacked"
+							unpackedCount++
+						}
+					}
+					if err == nil && !dry {
+						c.record(unpacked)
+					}
+					if err == nil {
+						unpackedSeen[unpackKey] = true
+					}
+				}
+			}
+		}
 		item := downloadResult{Host: e.Host, Repository: e.Repo, Ref: e.Ref, SHA: e.SHA, Format: e.Format, Path: p, Status: status}
+		item.UnpackStatus, item.UnpackPath = unpackStatus, unpackPath
 		if err != nil {
 			item.Error = err.Error()
 		}
 		report.Results = append(report.Results, item)
 		if !c.jsonOutput {
 			displayStatus := map[string]string{"cached": "Cached", "downloaded": "Downloaded", "planned": "Would download", "failed": "Failed"}[status]
-			fmt.Fprintf(out, "[%d/%d] %-14s %s@%s (%s, %s)\n", len(seen), total, displayStatus, e.Repo, label, e.Format, e.Host)
+			fmt.Fprintf(out, "[%d/%d] %-14s %s@%s (%s, %s)", len(seen), total, displayStatus, e.Repo, label, e.Format, e.Host)
+			if unpackStatus != "" {
+				fmt.Fprintf(out, "; unpack %s at %s", unpackStatus, unpackPath)
+			}
+			fmt.Fprintln(out)
 		}
 		if err != nil {
 			failed++
@@ -528,6 +587,7 @@ func (c *cache) download(ctx context.Context, g *github, entries []entry, dry bo
 	}
 	if c.jsonOutput {
 		report.Downloaded, report.Cached, report.Planned, report.Failed = downloaded, cached, planned, failed
+		report.Unpacked, report.CachedUnpacked, report.PlannedUnpacked = unpackedCount, cachedUnpacked, plannedUnpacked
 		for _, err := range errs {
 			if err != nil {
 				report.Errors = append(report.Errors, err.Error())
@@ -536,6 +596,9 @@ func (c *cache) download(ctx context.Context, g *github, entries []entry, dry bo
 		errs = append(errs, json.NewEncoder(out).Encode(report))
 	} else {
 		fmt.Fprintf(out, "\nDone: %d downloaded, %d cached, %d planned, %d failed", downloaded, cached, planned, failed)
+		if unpack {
+			fmt.Fprintf(out, "; unpacked=%d cached-unpacked=%d planned-unpacked=%d", unpackedCount, cachedUnpacked, plannedUnpacked)
+		}
 		if dry {
 			fmt.Fprint(out, " (dry run)")
 		}

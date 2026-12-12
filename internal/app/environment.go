@@ -11,17 +11,22 @@ import (
 )
 
 const cacheVariable = "ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE"
+const symlinkVariable = "ACTIONS_RUNNER_SYMLINK_CACHED_ACTIONS"
 
 var fixtureConfigRoot string
 
 func updateVariable(data []byte, value string, shell bool) []byte {
+	return updateVariableNamed(data, cacheVariable, value, shell)
+}
+
+func updateVariableNamed(data []byte, name, value string, shell bool) []byte {
 	newline := "\n"
 	if strings.Contains(string(data), "\r\n") {
 		newline = "\r\n"
 	}
-	line := cacheVariable + "=" + value
+	line := name + "=" + value
 	if shell {
-		line = "export " + cacheVariable + "='" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'"
+		line = "export " + name + "='" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'"
 	}
 	lines := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
 	var output []string
@@ -29,7 +34,7 @@ func updateVariable(data []byte, value string, shell bool) []byte {
 	for _, old := range lines {
 		trimmed := strings.TrimSpace(old)
 		trimmed = strings.TrimPrefix(trimmed, "export ")
-		if strings.HasPrefix(trimmed, cacheVariable+"=") {
+		if strings.HasPrefix(trimmed, name+"=") {
 			if !inserted {
 				output = append(output, line)
 				inserted = true
@@ -71,7 +76,7 @@ func configurationFiles(goos, scope, home, runner string) ([]string, bool, error
 		filepath.Join(home, ".zprofile"), filepath.Join(home, ".zshrc")}, true, nil
 }
 
-func configureEnvironment(scope, runner, explicit string, dry bool, out io.Writer) error {
+func configureEnvironment(scope, runner, explicit string, dry, useSymlinks bool, out io.Writer) error {
 	if scope != "runner" && scope != "user" && scope != "system" {
 		return errors.New("--scope must be runner, user, or system")
 	}
@@ -142,19 +147,24 @@ func configureEnvironment(scope, runner, explicit string, dry bool, out io.Write
 			}
 			value = "\"" + value + "\""
 		}
-		changes = append(changes, change{p, updateVariable(before, value, shell), mode})
+		configured := updateVariable(before, value, shell)
+		configured = updateVariableNamed(configured, symlinkVariable, fmt.Sprint(useSymlinks), shell)
+		changes = append(changes, change{p, configured, mode})
 	}
 	if err := safeDirectory(dir, !dry); err != nil && !(dry && errors.Is(err, os.ErrNotExist)) {
 		return fmt.Errorf("cache directory: %w", err)
 	}
 	if runtime.GOOS == "windows" && scope != "runner" {
-		if err := persistRegistry(scope, dir, dry); err != nil {
+		values := map[string]string{cacheVariable: dir, symlinkVariable: fmt.Sprint(useSymlinks)}
+		if err := persistRegistry(scope, values, dry); err != nil {
 			return err
 		}
 		fmt.Fprintf(out, "configured %s environment %s=%q dry-run=%t\n", scope, cacheVariable, dir, dry)
+		fmt.Fprintf(out, "configured %s environment %s=%t dry-run=%t\n", scope, symlinkVariable, useSymlinks, dry)
 	}
 	for _, ch := range changes {
 		fmt.Fprintf(out, "configure %q: %s=%q dry-run=%t\n", ch.path, cacheVariable, dir, dry)
+		fmt.Fprintf(out, "configure %q: %s=%t dry-run=%t\n", ch.path, symlinkVariable, useSymlinks, dry)
 		if dry {
 			continue
 		}
